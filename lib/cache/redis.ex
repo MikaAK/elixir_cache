@@ -16,6 +16,13 @@ defmodule Cache.Redis do
     strategy: [
       type: {:in, [:fifo, :lifo]},
       doc: "The type of queue to use for poolboy"
+    ],
+    timeout: [
+      type: :timeout,
+      doc:
+        "How long to wait for a pool connection, and again for Redis to reply (milliseconds, default 5000). " <>
+          "A call can wait up to twice this. On timeout the call returns a `:service_unavailable` error. " <>
+          "Not used as the connect timeout"
     ]
   ]
 
@@ -180,19 +187,26 @@ defmodule Cache.Redis do
       end
 
       def command(command, opts \\ []) do
-        @cache_adapter.command(@cache_name, command, opts)
+        @cache_adapter.command(@cache_name, command, with_configured_timeout(opts))
       end
 
       def command!(command, opts \\ []) do
-        @cache_adapter.command!(@cache_name, command, opts)
+        @cache_adapter.command!(@cache_name, command, with_configured_timeout(opts))
       end
 
       def pipeline(commands, opts \\ []) do
-        @cache_adapter.pipeline(@cache_name, commands, opts)
+        @cache_adapter.pipeline(@cache_name, commands, with_configured_timeout(opts))
       end
 
       def pipeline!(commands, opts \\ []) do
-        @cache_adapter.pipeline!(@cache_name, commands, opts)
+        @cache_adapter.pipeline!(@cache_name, commands, with_configured_timeout(opts))
+      end
+
+      defp with_configured_timeout(opts) do
+        case adapter_options()[:timeout] do
+          nil -> opts
+          timeout -> Keyword.put_new(opts, :timeout, timeout)
+        end
       end
     end
   end
@@ -219,6 +233,9 @@ defmodule Cache.Redis do
   @impl Cache
   def child_spec({pool_name, opts}) do
     {pool_opts, redis_opts} = Keyword.split(opts, [:size, :max_overflow])
+
+    # `:timeout` bounds checkouts and commands; Redix would read it as the connect timeout.
+    redis_opts = Keyword.delete(redis_opts, :timeout)
 
     :poolboy.child_spec(pool_name, pool_config(pool_name, pool_opts), redis_opts)
   end

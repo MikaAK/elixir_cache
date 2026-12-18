@@ -10,6 +10,9 @@ defmodule Cache.Redis.Global do
   # configured with `size:` crashes.
   @non_command_opts [:uri, :size, :max_overflow, :strategy]
 
+  # poolboy's and Redix's own default
+  @default_timeout 5_000
+
   def cache_key(pool_name, key) do
     "#{pool_name}:#{key}"
   end
@@ -17,7 +20,7 @@ defmodule Cache.Redis.Global do
   def command(pool_name, command, opts \\ []) do
     opts = Keyword.drop(opts, @non_command_opts)
 
-    :poolboy.transaction(pool_name, fn pid ->
+    checkout(pool_name, opts, fn pid ->
       pid |> Redix.command(command, opts) |> handle_response
     end)
   end
@@ -25,15 +28,13 @@ defmodule Cache.Redis.Global do
   def command!(pool_name, command, opts \\ []) do
     opts = Keyword.drop(opts, @non_command_opts)
 
-    :poolboy.transaction(pool_name, fn pid ->
-      Redix.command!(pid, command, opts)
-    end)
+    :poolboy.transaction(pool_name, &Redix.command!(&1, command, opts), checkout_timeout(opts))
   end
 
   def pipeline(pool_name, commands, opts \\ []) do
     opts = Keyword.drop(opts, @non_command_opts)
 
-    :poolboy.transaction(pool_name, fn pid ->
+    checkout(pool_name, opts, fn pid ->
       pid |> Redix.pipeline(commands, opts) |> handle_response
     end)
   end
@@ -41,17 +42,27 @@ defmodule Cache.Redis.Global do
   def pipeline!(pool_name, commands, opts \\ []) do
     opts = Keyword.drop(opts, @non_command_opts)
 
-    :poolboy.transaction(pool_name, fn pid ->
-      Redix.pipeline!(pid, commands, opts)
-    end)
+    :poolboy.transaction(pool_name, &Redix.pipeline!(&1, commands, opts), checkout_timeout(opts))
   end
 
-  def scan(pool_name, scan_opts, _opts) do
+  # A pool with no free connection exits the caller after the timeout: return it as an error.
+  defp checkout(pool_name, opts, fun) do
+    :poolboy.transaction(pool_name, fun, checkout_timeout(opts))
+  catch
+    :exit, {:timeout, _call} ->
+      {:error, ErrorMessage.service_unavailable("redis pool had no free connection in time")}
+  end
+
+  defp checkout_timeout(opts), do: opts[:timeout] || @default_timeout
+
+  def scan(pool_name, scan_opts, opts) do
     match = scan_opts[:match] || "*"
     count = scan_opts[:count] || @default_scan_count
     type = scan_opts[:type]
 
-    with {:ok, elements} <- scan_and_paginate(pool_name, "SCAN", nil, 0, match, count, type) do
+    command_for_cursor = &redis_scan_command(pool_name, "SCAN", nil, &1, match, count, type)
+
+    with {:ok, elements} <- scan_and_paginate(pool_name, command_for_cursor, 0, opts) do
       keys = Enum.map(elements, &String.replace_leading(&1, "#{pool_name}:", ""))
 
       {:ok, keys}
@@ -60,35 +71,24 @@ defmodule Cache.Redis.Global do
 
   defguard is_scan_op(operation) when operation in ["HSCAN", "SSCAN", "ZSCAN"]
 
-  def scan_collection(pool_name, operation, key, scan_opts, _opts) when is_scan_op(operation) do
+  def scan_collection(pool_name, operation, key, scan_opts, opts) when is_scan_op(operation) do
     match = scan_opts[:match] || "*"
     count = scan_opts[:count] || @default_scan_count
     type = scan_opts[:type]
 
-    scan_and_paginate(pool_name, operation, key, 0, match, count, type)
+    command_for_cursor = &redis_scan_command(pool_name, operation, key, &1, match, count, type)
+
+    scan_and_paginate(pool_name, command_for_cursor, 0, opts)
   end
 
-  defp scan_and_paginate(acc \\ [], pool_name, operation, key, cursor, match, count, type) do
-    with {:ok, data} <-
-           command(
-             pool_name,
-             redis_scan_command(pool_name, operation, key, cursor, match, count, type)
-           ) do
+  defp scan_and_paginate(acc \\ [], pool_name, command_for_cursor, cursor, opts) do
+    with {:ok, data} <- command(pool_name, command_for_cursor.(cursor), opts) do
       case data do
         ["0", elements] ->
           {:ok, acc ++ elements}
 
         [cursor, elements] ->
-          scan_and_paginate(
-            acc ++ elements,
-            pool_name,
-            operation,
-            key,
-            cursor,
-            match,
-            count,
-            type
-          )
+          scan_and_paginate(acc ++ elements, pool_name, command_for_cursor, cursor, opts)
       end
     end
   end
